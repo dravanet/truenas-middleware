@@ -1,5 +1,5 @@
 PORTNAME=	openzfs
-PORTVERSION=	2.4.4
+PORTVERSION=	2.4.5
 PORTREVISION=	
 DISTVERSIONPREFIX=	v
 CATEGORIES=	filesystems
@@ -27,7 +27,7 @@ OPTIONS_SUB=	yes
 USE_GITHUB=	yes
 GH_ACCOUNT=	dravanet
 GH_PROJECT=	openzfs-zfs
-GH_TAGNAME=	c6f56113ae
+GH_TAGNAME=	858a506e4a
 
 .include <bsd.port.pre.mk>
 
