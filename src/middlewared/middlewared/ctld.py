@@ -53,7 +53,7 @@ class CTLDControl:
         elif type_ == "chap-mutual":
             a = [':'.join([quote(x) for x in i[:4]]) for i in auths if len(i[1]) >= 12 and len(i[3]) >= 12]
 
-        args += ["auth={}".format(quote(i)) for i in a]
+        args += ["auth={}".format(i) for i in a]
 
         await self.cmd("auth-group-set", id, args)
 
