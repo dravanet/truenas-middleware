@@ -827,7 +827,7 @@ class SystemGeneralModel(sa.Model):
 
 class SystemGeneralService(ConfigService):
     instance: 'SystemGeneralService'
-    HTTPS_PROTOCOLS = ['TLSv1', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3']
+    HTTPS_PROTOCOLS = ['TLSv1', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3', 'TLSv1.3+PQC']
 
     class Config:
         namespace = 'system.general'
@@ -1132,6 +1132,13 @@ class SystemGeneralService(ConfigService):
                     f'{schema}.{key}',
                     f'When "{wildcard}" has been selected, selection of other addresses is not allowed'
                 )
+
+        protocols = data.get('ui_httpsprotocols') or []
+        if 'TLSv1.3+PQC' in protocols and protocols != ['TLSv1.3+PQC']:
+            verrors.add(
+                f'{schema}.ui_httpsprotocols',
+                'TLSv1.3+PQC must be the only selected HTTPS protocol'
+            )
 
         certificate_id = data.get('ui_certificate')
         cert = await CertificateService.instance.query(
