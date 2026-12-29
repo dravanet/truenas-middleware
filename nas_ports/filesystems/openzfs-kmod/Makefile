@@ -1,65 +1,73 @@
 PORTNAME=	openzfs
 PORTVERSION=	2.4.5
-PORTREVISION=	
-DISTVERSIONPREFIX=	v
-CATEGORIES=	filesystems
+PORTEPOCH=	1
+CATEGORIES=	filesystems sysutils
+MASTER_SITES=	https://github.com/openzfs/zfs/releases/download/zfs-${PORTVERSION}/
 PKGNAMESUFFIX?=	-kmod
+DISTNAME=	zfs-${DISTVERSION}
 
-MAINTAINER=	richard@kojedz.in
+PATCH_SITES=	https://github.com/openzfs/zfs/commit/
+PATCHFILES=	0ee8ea01bc16620bac8563ae5b3ad02098297641.patch:-p1
+
+MAINTAINER=	mm@FreeBSD.org
 COMMENT=	OpenZFS kernel module for FreeBSD
+WWW=		https://github.com/openzfs/zfs
 
 LICENSE=	CDDL
 
 USES=		cpe kmod
-USE_GITHUB=	yes
-GH_ACCOUNT=	dravanet
-GH_PROJECT=	openzfs-zfs
-GH_TAGNAME=	858a506e4a
+OPENZFS_TAGNAME=	743334913
 KMODTARGET?=	openzfs.ko
 
 PLIST_FILES=	${KMODDIR}/${KMODTARGET}
-PLIST_FILES+=	${KMODDIR}/${KMODTARGET}.debug
-PLIST_FILES+=	${KMODDIR}/openzfs-debug.ko
-PLIST_FILES+=	${KMODDIR}/openzfs-debug.ko.debug
 
-OPTIONS_DEFINE=	GCOV
+BROKEN_FreeBSD_14=	fails to build
+BROKEN_armv7=		fails to build
+
+OPTIONS_DEFINE=	DEBUG INVARIANTS GCOV
+OPTIONS_DEFAULT=	DEBUG INVARIANTS
 OPTIONS_SUB=	yes
 
 GCOV_DESC=	Build kernel module with GCOV support (Requires gcc)
 
-.include <bsd.port.pre.mk>
+INVARIANTS_DESC=	Build kernel module with INVARIANTS
+INVARIANTS_IMPLIES=	DEBUG
 
-.if ${OSVERSION} >= 1300000 && ${OSVERSION} < 1300013
-IGNORE=	needs FreeBSD 12/13 with AES-CCM support
-.endif
+WRKSRC_SUBDIR=	module
+PATCH_WRKSRC=	${WRKDIR}/${DISTNAME}
+MAKEFILE=	Makefile.bsd
+
+.include <bsd.port.options.mk>
 
 MAKE_OPTS+=	SYSDIR=${SRC_BASE}/sys
+
+.if ${PORT_OPTIONS:MDEBUG}
+MAKE_OPTS+=	WITH_DEBUG=true
+PLIST_FILES+=	${KMODDIR}/${KMODTARGET}.debug
+.endif
+
+.if ${PORT_OPTIONS:MINVARIANTS}
+MAKE_OPTS+=	WITH_INVARIANTS=true
+.endif
 
 .if ${PORT_OPTIONS:MGCOV}
 USE_GCC=	yes
 MAKE_OPTS+=	WITH_GCOV=true
 .endif
 
-ZFS_META_GITREV=	${GH_PROJECT}-${GH_TAGNAME}
-ZFS_META_RELEASE=	${GH_PROJECT}_${GH_TAGNAME}
-ZFS_META_VERSION=	${DISTVERSIONPREFIX}${PORTVERSION}
+ZFS_META_GITREV=	zfs-${PORTVERSION}-0-g${OPENZFS_TAGNAME}-dist
+ZFS_META_RELEASE=	1
+ZFS_META_VERSION=	${PORTVERSION}
 
 post-patch:
-	${ECHO} '#define ZFS_META_GITREV "${ZFS_META_GITREV}"' > ${WRKSRC}/include/zfs_gitrev.h
-	${ECHO} '#define ZFS_META_RELEASE "${ZFS_META_RELEASE}"' > ${WRKSRC}/zfs_config.h
-	${ECHO} '#define ZFS_META_VERSION "${ZFS_META_VERSION}"' >> ${WRKSRC}/zfs_config.h
-
-do-build:
-	(cd ${WRKSRC}/module/ && make -f Makefile.bsd CC=${CC} ${MAKE_OPTS} clean all \
-	    WITH_DEBUG=true WITH_INVARIANTS=true)
-	mv ${WRKSRC}/module/openzfs.ko ${WRKSRC}/module/openzfs-debug.ko
-	mv ${WRKSRC}/module/openzfs.ko.debug ${WRKSRC}/module/openzfs-debug.ko.debug
-	(cd ${WRKSRC}/module/ && make -f Makefile.bsd CC=${CC} ${MAKE_OPTS} clean all)
+	${ECHO} '#define ZFS_META_GITREV "${ZFS_META_GITREV}"' > ${WRKDIR}/${DISTNAME}/include/zfs_gitrev.h
+	${ECHO} '#define ZFS_META_RELEASE "${ZFS_META_RELEASE}"' > ${WRKDIR}/${DISTNAME}/zfs_config.h
+	${ECHO} '#define ZFS_META_VERSION "${ZFS_META_VERSION}"' >> ${WRKDIR}/${DISTNAME}/zfs_config.h
 
 do-install:
-	${INSTALL} ${WRKSRC}/module/openzfs-debug.ko ${STAGEDIR}${KMODDIR}/openzfs-debug.ko
-	${INSTALL} ${WRKSRC}/module/openzfs-debug.ko.debug ${STAGEDIR}${KMODDIR}/openzfs-debug.ko.debug
-	${INSTALL} ${WRKSRC}/module/openzfs.ko ${STAGEDIR}${KMODDIR}/${KMODTARGET}
-	${INSTALL} ${WRKSRC}/module/openzfs.ko.debug ${STAGEDIR}${KMODDIR}/${KMODTARGET}.debug
+	${INSTALL} ${WRKSRC}/openzfs.ko ${STAGEDIR}${KMODDIR}/${KMODTARGET}
+.if ${PORT_OPTIONS:MDEBUG}
+	${INSTALL} ${WRKSRC}/openzfs.ko.debug ${STAGEDIR}${KMODDIR}/${KMODTARGET}.debug
+.endif
 
-.include <bsd.port.post.mk>
+.include <bsd.port.mk>
