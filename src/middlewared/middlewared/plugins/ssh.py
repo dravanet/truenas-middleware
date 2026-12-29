@@ -33,6 +33,8 @@ class SSHModel(sa.Model):
     ssh_host_ed25519_key = sa.Column(sa.EncryptedText(), nullable=True)
     ssh_host_ed25519_key_pub = sa.Column(sa.Text(), nullable=True)
     ssh_host_ed25519_key_cert_pub = sa.Column(sa.Text(), nullable=True)
+    ssh_host_mldsa44_ed25519_key = sa.Column(sa.EncryptedText(), nullable=True)
+    ssh_host_mldsa44_ed25519_key_pub = sa.Column(sa.Text(), nullable=True)
     ssh_host_key = sa.Column(sa.EncryptedText(), nullable=True)
     ssh_host_key_pub = sa.Column(sa.Text(), nullable=True)
     ssh_host_rsa_key = sa.Column(sa.EncryptedText(), nullable=True)
@@ -148,6 +150,8 @@ class SSHService(SystemServiceService):
             "ssh_host_ed25519_key",
             "ssh_host_ed25519_key.pub",
             "ssh_host_ed25519_key-cert.pub",
+            "ssh_host_mldsa44_ed25519_key",
+            "ssh_host_mldsa44_ed25519_key.pub",
         ]]
         for path, column in keys:
             if os.path.exists(path):
