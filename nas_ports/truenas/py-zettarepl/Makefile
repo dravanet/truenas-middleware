@@ -1,7 +1,7 @@
 # $FreeBSD$
 
 PORTNAME=	zettarepl
-PORTVERSION=	25.10.4.1
+PORTVERSION=	25.10.4.2
 CATEGORIES=	truenas
 VALID_CATEGORIES+= truenas
 PKGNAMEPREFIX=	${PYTHON_PKGNAMEPREFIX}
@@ -13,7 +13,7 @@ USES=		python:3.6+
 USE_PYTHON=	autoplist distutils
 USE_GITHUB=	yes
 GH_ACCOUNT=	dravanet
-GH_TAGNAME=	fa3e024da9
+GH_TAGNAME=	6fbd4d295d
 
 RUN_DEPENDS=	${PYTHON_PKGNAMEPREFIX}coloredlogs>0:devel/py-coloredlogs@${PY_FLAVOR} \
 		${PYTHON_PKGNAMEPREFIX}croniter>0:sysutils/py-croniter@${PY_FLAVOR} \
