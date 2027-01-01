@@ -570,11 +570,10 @@ class Controller:
                 pblocksize=iscsi.disable_report_block_size,
             )
         else:
-            expected_disk = f'zvol/{dataset}'
-            if extent.disk != expected_disk:
+            if extent.disk != f'zvol/{dataset}':
                 raise Internal(
-                    f'extent {target_name!r} uses dataset {extent.disk!r} '
-                    f'(expected: {expected_disk!r})'
+                    f'iSCSI extent {target_name!r} already refers to '
+                    'another dataset'
                 )
 
         target = await self.backend.iscsi.find_target(target_name)
@@ -629,6 +628,25 @@ class Controller:
 
         return context
 
+    async def _nfs_shares_for_dataset(self, comment, dataset):
+        """Find NFS shares with ``comment`` that export exactly ``dataset``.
+
+        Comments are client-supplied and not unique, so a comment match alone
+        does not establish that a share belongs to this dataset.
+        """
+        path = f'/mnt/{dataset}'
+        shares = [
+            share
+            for share in await self.backend.nfs.find_by_comment(comment)
+            if share.paths == (path,)
+        ]
+        if len(shares) > 1:
+            raise Unavailable(
+                'Unexpected data returned from NAS, multiple NFS shares '
+                'export the same dataset'
+            )
+        return shares[0] if shares else None
+
     async def _create_nfs_volume(
         self,
         configuration,
@@ -636,30 +654,15 @@ class Controller:
         dataset,
     ):
         path = f'/mnt/{dataset}'
-        shares = await self.backend.nfs.find_by_comment(request_name)
+        share = await self._nfs_shares_for_dataset(request_name, dataset)
 
-        if not shares:
+        if share is None:
             await self.backend.nfs.create(
                 comment=request_name,
                 path=path,
                 hosts=configuration.nfs.allowedhosts,
                 networks=configuration.nfs.allowednetworks,
             )
-        else:
-            if len(shares) > 1:
-                raise Unavailable(
-                    'Unexpected data returned from NAS, multiple items have '
-                    f'same comment: {shares}'
-                )
-
-            share = shares[0]
-            if len(share.paths) != 1:
-                raise Internal(f'share {request_name!r} uses more paths')
-            if share.paths[0] != path:
-                raise Internal(
-                    f'share {request_name!r} uses dataset {share.paths[0]!r} '
-                    f'(expected: {path!r})'
-                )
 
         return {
             'nfs': {
@@ -714,28 +717,32 @@ class Controller:
             await self._remove_dataset(info, configuration)
 
     async def _delete_nfs_volume(self, info):
-        shares = await self.backend.nfs.find_by_comment(info.comments)
-        if len(shares) > 1:
-            raise Unavailable(
-                'Unexpected data returned from NAS, multiple items have same '
-                f'comment: {shares}'
-            )
-        if shares:
-            await self.backend.nfs.delete(shares[0].id)
+        share = await self._nfs_shares_for_dataset(info.comments, info.id)
+        if share is not None:
+            await self.backend.nfs.delete(share.id)
 
     async def _delete_iscsi_volume(self, info):
         target_name = dataset_target_name(info.id)
 
+        extent = await self.backend.iscsi.find_extent(target_name)
+        if extent is not None:
+            if extent.disk != f'zvol/{info.id}':
+                raise Internal(
+                    f'iSCSI extent {target_name!r} already refers to '
+                    'another dataset'
+                )
+            await self.backend.iscsi.delete_extent(extent.id)
+
         target = await self.backend.iscsi.find_target(target_name)
         if target is not None:
+            if await self.backend.iscsi.find_association(target.id):
+                raise Internal(
+                    f'iSCSI target {target_name!r} still has LUNs defined'
+                )
             auth = await self.backend.iscsi.auth_for_target(target)
             await self.backend.iscsi.delete_target(target.id)
             if auth is not None:
                 await self.backend.iscsi.delete_auth(auth.id)
-
-        extent = await self.backend.iscsi.find_extent(target_name)
-        if extent is not None:
-            await self.backend.iscsi.delete_extent(extent.id)
 
     async def _remove_dataset(
         self,

@@ -7,11 +7,16 @@ import textwrap
 import grpc
 import pytest
 
+from middlewared.tcsi import controller as controller_module
+from middlewared.tcsi import server as server_module
+from middlewared.tcsi.ids import dataset_from_req_name
+from middlewared.tcsi.model import CONFIG_SELECTOR, NFSShare
 from middlewared.tcsi.proto import csi_pb2, csi_pb2_grpc
 from middlewared.tcsi.server import TCSIServer
 
 
 from tcsi_test_support import (
+    FakeBackend,
     TEST_SEED1,
     TEST_SEED2,
     TESTPUBLICKEY0,
@@ -264,6 +269,13 @@ def write_keyed_config(tmp_path, listen):
           other-key:
             alg: ml-dsa-44
             publickey: {TESTPUBLICKEY2}
+        nfs:
+          server: nas.example.com
+          allowedhosts: []
+          allowednetworks: []
+        iscsi:
+          portal: nas.example.com:3260
+          portalid: 1
         configurations:
           default:
             dataset: tank/csi
@@ -406,5 +418,121 @@ def test_removed_rpcs_are_unimplemented(tmp_path, monkeypatch):
                 )
         finally:
             await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_signed_cross_configuration_object_isolation(tmp_path, monkeypatch):
+    backend = FakeBackend()
+    monkeypatch.setattr(server_module, 'Backend', lambda: backend)
+    monkeypatch.setattr(
+        controller_module, 'set_world_writable', lambda path: None,
+    )
+
+    socket_path = tmp_path / 'csi.sock'
+    config_path = write_keyed_config(tmp_path, f'unix:{socket_path}')
+    monkeypatch.setenv('TCSI_CONFIG', str(config_path))
+    foreign = NFSShare(id=99, comment='foreign-pvc', paths=('/mnt/tank/important',))
+    backend.nfs.shares.append(foreign)
+
+    mount_multi = csi_pb2.VolumeCapability(
+        access_mode=csi_pb2.VolumeCapability.AccessMode(
+            mode=csi_pb2.VolumeCapability.AccessMode.MULTI_NODE_MULTI_WRITER,
+        ),
+        mount=csi_pb2.VolumeCapability.MountVolume(),
+    )
+    block = csi_pb2.VolumeCapability(
+        access_mode=csi_pb2.VolumeCapability.AccessMode(
+            mode=csi_pb2.VolumeCapability.AccessMode.SINGLE_NODE_WRITER,
+        ),
+        block=csi_pb2.VolumeCapability.BlockVolume(),
+    )
+
+    async def scenario():
+        server = TCSIServer()
+        await server.start()
+
+        async with grpc.aio.insecure_channel(
+            f'unix:{socket_path}',
+        ) as channel:
+            stub = csi_pb2_grpc.ControllerStub(channel)
+
+            async def call(method, request, seed):
+                return await getattr(stub, method)(
+                    request,
+                    metadata=signed_metadata(
+                        f'/csi.v1.Controller/{method}', request, seed=seed,
+                    ),
+                )
+
+            # A colliding NFS comment must neither leak nor delete a share
+            # exported outside the authorized dataset root.
+            created = await call(
+                'CreateVolume',
+                csi_pb2.CreateVolumeRequest(
+                    name='foreign-pvc',
+                    parameters={CONFIG_SELECTOR: 'default'},
+                    volume_capabilities=[mount_multi],
+                ),
+                TEST_SEED1,
+            )
+            dataset = created.volume.volume_id
+            assert dataset.startswith('tank/csi/')
+            await call(
+                'DeleteVolume',
+                csi_pb2.DeleteVolumeRequest(volume_id=dataset),
+                TEST_SEED1,
+            )
+            assert foreign in backend.nfs.shares
+
+            # A colliding iSCSI leaf name must not touch another root's objects.
+            created = await call(
+                'CreateVolume',
+                csi_pb2.CreateVolumeRequest(
+                    name='shared-pvc',
+                    parameters={CONFIG_SELECTOR: 'default'},
+                    volume_capabilities=[block],
+                ),
+                TEST_SEED1,
+            )
+            dataset_a = created.volume.volume_id
+            leaf = dataset_from_req_name('shared-pvc')
+            assert backend.iscsi.extents[leaf].disk == f'zvol/{dataset_a}'
+            auth = next(iter(backend.iscsi.auths.values()))
+
+            with pytest.raises(grpc.aio.AioRpcError) as excinfo:
+                await call(
+                    'CreateVolume',
+                    csi_pb2.CreateVolumeRequest(
+                        name='shared-pvc',
+                        parameters={CONFIG_SELECTOR: 'other'},
+                        volume_capabilities=[block],
+                    ),
+                    TEST_SEED2,
+                )
+            assert excinfo.value.code() == grpc.StatusCode.INTERNAL
+            assert 'zvol/tank/csi/' not in excinfo.value.details()
+
+            dataset_b = f'tank/other/{leaf}'
+            assert dataset_b in backend.dataset.datasets
+            with pytest.raises(grpc.aio.AioRpcError) as excinfo:
+                await call(
+                    'DeleteVolume',
+                    csi_pb2.DeleteVolumeRequest(volume_id=dataset_b),
+                    TEST_SEED2,
+                )
+            assert excinfo.value.code() == grpc.StatusCode.INTERNAL
+            assert backend.iscsi.extents[leaf].disk == f'zvol/{dataset_a}'
+            assert leaf in backend.iscsi.targets
+            assert auth.id in backend.iscsi.auths
+
+            with pytest.raises(grpc.aio.AioRpcError) as excinfo:
+                await call(
+                    'DeleteVolume',
+                    csi_pb2.DeleteVolumeRequest(volume_id=dataset_a),
+                    TEST_SEED2,
+                )
+            assert excinfo.value.code() == grpc.StatusCode.UNAUTHENTICATED
+        await server.stop()
 
     asyncio.run(scenario())

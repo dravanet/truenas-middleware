@@ -7,6 +7,7 @@ from middlewared.tcsi.controller import Controller
 from middlewared.tcsi.errors import (
     AlreadyExists,
     FailedPrecondition,
+    Internal,
     InvalidArgument,
     InvalidVolumeID,
     NotFound,
@@ -30,6 +31,7 @@ from middlewared.tcsi.model import (
     CreateVolumeRequest,
     DeleteSnapshotRequest,
     DeleteVolumeRequest,
+    NFSShare,
     SnapshotInfo,
     ValidateVolumeCapabilitiesRequest,
     VolumeCapability,
@@ -1210,3 +1212,87 @@ def test_create_volume_from_snapshot_same_configuration_and_scope():
         auth_scope=sparse_scope,
     ))
     assert restored.volume_id.startswith('tank/sparse/')
+
+
+def test_nfs_comment_collision_does_not_delete_foreign_share(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    foreign = NFSShare(id=99, comment='pvc-1', paths=('/mnt/tank/important',))
+    backend.nfs.shares.append(foreign)
+
+    result = run(controller.create_volume(create_request(
+        capabilities=(MOUNT_MULTI,),
+    )))
+    dataset = result.volume_id
+    assert dataset in backend.dataset.datasets
+    assert foreign in backend.nfs.shares
+    assert len(backend.nfs.shares) == 2
+
+    run(controller.delete_volume(DeleteVolumeRequest(volume_id=dataset)))
+    assert foreign in backend.nfs.shares
+    assert dataset not in backend.dataset.datasets
+
+
+def test_nfs_duplicate_shares_for_dataset_are_rejected(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    dataset = expected_dataset()
+    backend.nfs.shares.extend([
+        NFSShare(id=91, comment='pvc-1', paths=(f'/mnt/{dataset}',)),
+        NFSShare(id=92, comment='pvc-1', paths=(f'/mnt/{dataset}',)),
+    ])
+
+    with pytest.raises(Unavailable, match='multiple NFS shares'):
+        run(controller.create_volume(create_request(capabilities=(MOUNT_MULTI,))))
+    assert dataset in backend.dataset.datasets
+    assert backend.dataset.deleted == []
+
+    with pytest.raises(Unavailable, match='multiple NFS shares'):
+        run(controller.delete_volume(DeleteVolumeRequest(volume_id=dataset)))
+    assert backend.nfs.shares
+    assert dataset in backend.dataset.datasets
+
+
+def test_iscsi_leaf_name_collision_across_configurations():
+    config = make_config(configurations={
+        'default': {
+            'dataset': 'tank/csi', 'deletePolicy': 'delete', 'sparse': False,
+        },
+        'other': {
+            'dataset': 'tank/other', 'deletePolicy': 'delete', 'sparse': False,
+        },
+    })
+    controller, backend = build_controller(config=config)
+
+    first = run(controller.create_volume(create_request(capabilities=(BLOCK,))))
+    dataset_a = first.volume_id
+    target_name = dataset_from_req_name('pvc-1')
+    assert backend.iscsi.extents[target_name].disk == f'zvol/{dataset_a}'
+    assert target_name in backend.iscsi.targets
+    auth = next(iter(backend.iscsi.auths.values()))
+
+    with pytest.raises(Internal) as excinfo:
+        run(controller.create_volume(create_request(
+            capabilities=(BLOCK,),
+            parameters={CONFIG_SELECTOR: 'other'},
+        )))
+    assert 'zvol/tank/csi' not in str(excinfo.value)
+    dataset_b = f'tank/other/{target_name}'
+    assert dataset_b in backend.dataset.datasets
+    assert backend.dataset.deleted == []
+
+    # Deleting the colliding dataset must not touch another root's iSCSI
+    # objects.
+    with pytest.raises(Internal):
+        run(controller.delete_volume(DeleteVolumeRequest(volume_id=dataset_b)))
+    assert dataset_b in backend.dataset.datasets
+    assert backend.iscsi.extents[target_name].disk == f'zvol/{dataset_a}'
+    assert target_name in backend.iscsi.targets
+    assert auth.id in backend.iscsi.auths
+    assert backend.dataset.deleted == []
+
+    run(controller.delete_volume(DeleteVolumeRequest(volume_id=dataset_a)))
+    assert dataset_a not in backend.dataset.datasets
+    assert backend.iscsi.extents == {}
+    assert backend.iscsi.targets == {}
+    assert backend.iscsi.auths == {}

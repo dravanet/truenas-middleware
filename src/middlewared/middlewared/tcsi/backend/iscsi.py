@@ -233,12 +233,16 @@ class ISCSIBackend:
             return None
         return await self.find_auth_by_tag(int(target.groups[0].auth))
 
-    async def find_association(self, target_id, extent_id):
+    async def find_association(self, target_id, extent_id=None):
         from middlewared.plugins.iscsi import iSCSITargetToExtentService
+
+        filters = [['target', '=', target_id]]
+        if extent_id is not None:
+            filters.append(['extent', '=', extent_id])
 
         try:
             rows = await iSCSITargetToExtentService.instance.query(
-                [['target', '=', target_id], ['extent', '=', extent_id]], {},
+                filters, {},
             )
         except Exception as error:
             raise Unavailable(f'failed querying iSCSI associations: {error}')

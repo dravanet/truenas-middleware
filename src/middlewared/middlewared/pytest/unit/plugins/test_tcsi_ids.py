@@ -46,7 +46,10 @@ def test_split_volume_id():
     assert split_volume_id('tank/csi/a:b') == 'tank/csi/a:b'
 
 
-@pytest.mark.parametrize('value', ['', 'tank/csi/x@snap'])
+@pytest.mark.parametrize('value', [
+    '', 'tank/csi/x@snap', 'tank/../csi/x', 'tank/csi//x',
+    '/tank/csi/x', 'tank/csi/x ', 'tank/csi/#x',
+])
 def test_split_volume_id_invalid(value):
     error = InvalidArgument if value == '' else InvalidVolumeID
     with pytest.raises(error):
@@ -59,7 +62,10 @@ def test_snapshot_id_roundtrip():
     assert split_snapshot_id(value) == ('tank/csi/abc', 'a' * 32)
 
 
-@pytest.mark.parametrize('value', ['', 'no-at', '@name', 'dataset@', 'a@b@c'])
+@pytest.mark.parametrize('value', [
+    '', 'no-at', '@name', 'dataset@', 'a@b@c',
+    'tank/../csi@snap', 'tank/csi#x@snap', 'tank/csi/x @snap',
+])
 def test_split_snapshot_id_invalid(value):
     error = InvalidArgument if value == '' else InvalidSnapshotID
     with pytest.raises(error):

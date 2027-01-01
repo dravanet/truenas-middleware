@@ -276,6 +276,10 @@ class FakeISCSIBackend:
             name: extent for name, extent in self.extents.items()
             if extent.id != extent_id
         }
+        self.associations = {
+            association for association in self.associations
+            if association[1] != extent_id
+        }
 
     async def find_target(self, name):
         return self.targets.get(name)
@@ -347,8 +351,12 @@ class FakeISCSIBackend:
             return None
         return await self.find_auth_by_tag(int(target.groups[0].auth))
 
-    async def find_association(self, target_id, extent_id):
-        return (target_id, extent_id) in self.associations
+    async def find_association(self, target_id, extent_id=None):
+        return any(
+            target == target_id
+            and (extent_id is None or extent == extent_id)
+            for target, extent in self.associations
+        )
 
     async def create_association(self, *, target_id, extent_id, lunid=0):
         self.associations.add((target_id, extent_id))

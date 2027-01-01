@@ -53,7 +53,7 @@ def split_volume_id(volume_id_value: str) -> str:
     if not volume_id_value:
         raise InvalidArgument('No VolumeId specified')
 
-    if '@' in volume_id_value:
+    if not is_safe_dataset_path(volume_id_value):
         raise InvalidVolumeID(f'Invalid VolumeId received: {volume_id_value}')
 
     return volume_id_value
@@ -69,7 +69,10 @@ def split_snapshot_id(snapshot_id_value: str):
         raise InvalidArgument('No SnapshotId specified')
 
     dataset, at, name = snapshot_id_value.rpartition('@')
-    if not dataset or not at or not name or '@' in dataset:
+    if (
+        not dataset or not at or not name
+        or not is_safe_dataset_path(dataset)
+    ):
         raise InvalidSnapshotID(
             f'Invalid SnapshotId received: {snapshot_id_value}'
         )
