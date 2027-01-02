@@ -42,6 +42,7 @@ from tcsi_test_support import (
     AllowAllAuth,
     FakeBackend,
     TESTPUBLICKEY0,
+    TESTPUBLICKEY1,
     make_config,
 )
 
@@ -318,16 +319,20 @@ def test_create_volume_nas_selector_is_ignored(monkeypatch):
 def test_create_block_without_iscsi_configuration():
     raw = {
         'schemaVersion': 1,
-        'keys': {
-            'default-key': {
-                'alg': 'ml-dsa-44',
-                'publickey': TESTPUBLICKEY0,
-            },
-        },
-        'configurations': {
-            'default': {
-                'dataset': 'tank/csi',
-                'deletePolicy': 'delete',
+        'clients': {
+            'client1': {
+                'keys': [
+                    {
+                        'alg': 'ml-dsa-44',
+                        'publickey': TESTPUBLICKEY0,
+                    },
+                ],
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/csi',
+                        'deletePolicy': 'delete',
+                    },
+                },
             },
         },
     }
@@ -990,21 +995,25 @@ def test_create_volume_from_snapshot_rejects_cross_configuration(monkeypatch):
     from middlewared.tcsi.config import parse_config
     config = parse_config({
         'schemaVersion': 1,
-        'keys': {
-            'default-key': {
-                'alg': 'ml-dsa-44',
-                'publickey': TESTPUBLICKEY0,
-            },
-        },
-        'nfs': {'server': 'nas.example.com'},
-        'configurations': {
-            'default': {
-                'dataset': 'tank/csi',
-                'deletePolicy': 'delete',
-            },
-            'other': {
-                'dataset': 'tank/other',
-                'deletePolicy': 'delete',
+        'clients': {
+            'client1': {
+                'keys': [
+                    {
+                        'alg': 'ml-dsa-44',
+                        'publickey': TESTPUBLICKEY0,
+                    },
+                ],
+                'nfs': {'server': 'nas.example.com'},
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/csi',
+                        'deletePolicy': 'delete',
+                    },
+                    'other': {
+                        'dataset': 'tank/other',
+                        'deletePolicy': 'delete',
+                    },
+                },
             },
         },
     })
@@ -1061,22 +1070,26 @@ def _configured_auth_controller():
 
     config = parse_config({
         'schemaVersion': 1,
-        'keys': {
-            'default-key': {
-                'alg': 'ml-dsa-44',
-                'publickey': TESTPUBLICKEY0,
-            },
-        },
-        'nfs': {'server': 'nas.example.com'},
-        'iscsi': {'portal': 'nas.example.com:3260', 'portalid': 1},
-        'configurations': {
-            'default': {
-                'dataset': 'tank/csi',
-                'deletePolicy': 'delete',
-            },
-            'sparse': {
-                'dataset': 'tank/sparse',
-                'deletePolicy': 'delete',
+        'clients': {
+            'client1': {
+                'keys': [
+                    {
+                        'alg': 'ml-dsa-44',
+                        'publickey': TESTPUBLICKEY0,
+                    },
+                ],
+                'nfs': {'server': 'nas.example.com'},
+                'iscsi': {'portal': 'nas.example.com:3260', 'portalid': 1},
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/csi',
+                        'deletePolicy': 'delete',
+                    },
+                    'sparse': {
+                        'dataset': 'tank/sparse',
+                        'deletePolicy': 'delete',
+                    },
+                },
             },
         },
     })
@@ -1087,7 +1100,7 @@ def test_operations_require_matching_authenticated_scope():
     from middlewared.tcsi.auth import AuthScope
 
     controller, backend = _configured_auth_controller()
-    wrong_scope = AuthScope(configuration='sparse')
+    wrong_scope = AuthScope(client='other-client')
 
     with pytest.raises(Unauthenticated, match='not authorized'):
         run(controller.create_volume(
@@ -1142,7 +1155,7 @@ def test_operations_require_matching_authenticated_scope():
 
     result = run(controller.create_volume(
         create_request(name='default-volume', capabilities=(BLOCK,)),
-        auth_scope=AuthScope(configuration='default'),
+        auth_scope=AuthScope(client='client1'),
     ))
     assert result.volume_id.startswith('tank/csi/')
 
@@ -1152,26 +1165,25 @@ def test_operations_require_matching_authenticated_scope():
             capabilities=(BLOCK,),
             parameters={CONFIG_SELECTOR: 'sparse'},
         ),
-        auth_scope=AuthScope(configuration='sparse'),
+        auth_scope=AuthScope(client='client1'),
     ))
     assert result.volume_id.startswith('tank/sparse/')
 
-    with pytest.raises(Unauthenticated, match='not authorized'):
-        run(controller.create_volume(
-            create_request(
-                name='wrong-scope',
-                capabilities=(BLOCK,),
-                parameters={CONFIG_SELECTOR: 'sparse'},
-            ),
-            auth_scope=AuthScope(configuration='default'),
-        ))
+    assert run(controller.create_volume(
+        create_request(
+            name='same-client-other-config',
+            capabilities=(BLOCK,),
+            parameters={CONFIG_SELECTOR: 'sparse'},
+        ),
+        auth_scope=AuthScope(client='client1'),
+    )).volume_id.startswith('tank/sparse/')
 
 
 def test_create_volume_from_snapshot_same_configuration_and_scope():
     from middlewared.tcsi.auth import AuthScope
 
     controller, backend = _configured_auth_controller()
-    sparse_scope = AuthScope(configuration='sparse')
+    sparse_scope = AuthScope(client='client1')
 
     source = run(controller.create_volume(
         create_request(
@@ -1196,7 +1208,7 @@ def test_create_volume_from_snapshot_same_configuration_and_scope():
                     kind='snapshot', id=snapshot.snapshot_id,
                 ),
             ),
-            auth_scope=AuthScope(configuration='default'),
+            auth_scope=AuthScope(client='client1'),
         ))
     assert len(backend.dataset.created) == created_before
 
@@ -1296,3 +1308,84 @@ def test_iscsi_leaf_name_collision_across_configurations():
     assert backend.iscsi.extents == {}
     assert backend.iscsi.targets == {}
     assert backend.iscsi.auths == {}
+
+
+def test_clients_with_same_configuration_name_are_isolated(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    from middlewared.tcsi.auth import AuthScope, SignatureAuth
+    from middlewared.tcsi.config import parse_config
+
+    config = parse_config({
+        'schemaVersion': 1,
+        'clients': {
+            'client1': {
+                'keys': [
+                    {
+                        'alg': 'ml-dsa-44',
+                        'publickey': TESTPUBLICKEY0,
+                    },
+                ],
+                'nfs': {'server': 'nas.example.com'},
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/client1',
+                        'deletePolicy': 'delete',
+                    },
+                },
+            },
+            'client2': {
+                'keys': [
+                    {
+                        'alg': 'ml-dsa-44',
+                        'publickey': TESTPUBLICKEY1,
+                    },
+                ],
+                'nfs': {'server': 'nas.example.com'},
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/client2',
+                        'deletePolicy': 'delete',
+                    },
+                },
+            },
+        },
+    })
+    controller, backend = build_controller(
+        config=config, auth=SignatureAuth(config),
+    )
+    scope1 = AuthScope(client='client1')
+    scope2 = AuthScope(client='client2')
+
+    first = run(controller.create_volume(
+        create_request(capabilities=(MOUNT_MULTI,)),
+        auth_scope=scope1,
+    ))
+    second = run(controller.create_volume(
+        create_request(capabilities=(MOUNT_MULTI,)),
+        auth_scope=scope2,
+    ))
+    assert first.volume_id.startswith('tank/client1/')
+    assert second.volume_id.startswith('tank/client2/')
+
+    with pytest.raises(Unauthenticated, match='not authorized'):
+        run(controller.delete_volume(
+            DeleteVolumeRequest(volume_id=first.volume_id),
+            auth_scope=scope2,
+        ))
+
+    snapshot = run(controller.create_snapshot(
+        create_snapshot_request(first.volume_id, 'snap-1'),
+        auth_scope=scope1,
+    ))
+    with pytest.raises(InvalidArgument, match='same configuration'):
+        run(controller.create_volume(
+            create_request(
+                name='restored-default',
+                capabilities=(MOUNT_MULTI,),
+                volume_content_source=VolumeContentSource(
+                    kind='snapshot', id=snapshot.snapshot_id,
+                ),
+            ),
+            auth_scope=scope2,
+        ))
+    assert first.volume_id in backend.dataset.datasets

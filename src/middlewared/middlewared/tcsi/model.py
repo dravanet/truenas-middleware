@@ -142,7 +142,6 @@ class ISCSIConfig:
 
 @dataclass(frozen=True)
 class KeyConfig:
-    name: str
     key_type: str
     public_key: bytes
 
@@ -150,27 +149,21 @@ class KeyConfig:
 @dataclass(frozen=True)
 class VolumeConfig:
     name: str
+    client: str
     dataset: str
     delete_policy: str
     sparse: bool = False
     nfs: Optional[NFSConfig] = None
     iscsi: Optional[ISCSIConfig] = None
-    keys: Optional[tuple[str, ...]] = None
 
 
 @dataclass(frozen=True)
-class LocalConfiguration:
-    """Configuration for the local NAS (single instance by design)."""
-
+class ClientConfig:
+    name: str
+    keys: tuple[KeyConfig, ...] = ()
     nfs: Optional[NFSConfig] = None
     iscsi: Optional[ISCSIConfig] = None
-    keys: dict[str, KeyConfig] = field(default_factory=dict)
     configurations: dict = field(default_factory=dict)
-
-    def keys_for(self, configuration):
-        if configuration.keys is not None:
-            return tuple(self.keys[name] for name in configuration.keys)
-        return tuple(self.keys.values())
 
     def configuration(self, name):
         return self.configurations.get(name)
@@ -195,19 +188,44 @@ class ServerConfig:
 class ControllerConfig:
     path: str
     server: ServerConfig
-    configuration: LocalConfiguration
+    clients: dict[str, ClientConfig] = field(default_factory=dict)
+
+    def client(self, name):
+        return self.clients.get(name)
+
+    def configuration(self, client_name, name):
+        client = self.client(client_name)
+        if client is None:
+            return None
+        return client.configuration(name)
+
+    def configuration_for_dataset(self, dataset):
+        matches = [
+            cfg
+            for client in self.clients.values()
+            for cfg in client.configurations.values()
+            if dataset.startswith(f'{cfg.dataset}/')
+        ]
+        if not matches:
+            return None
+        return max(matches, key=lambda cfg: len(cfg.dataset))
 
     def summary(self):
         return {
-            'configurations': {
-                cfg.name: {
-                    'dataset': cfg.dataset,
-                    'deletePolicy': cfg.delete_policy,
-                    'sparse': cfg.sparse,
-                    'nfs': cfg.nfs is not None,
-                    'iscsi': cfg.iscsi is not None,
+            'clients': {
+                client.name: {
+                    'configurations': {
+                        cfg.name: {
+                            'dataset': cfg.dataset,
+                            'deletePolicy': cfg.delete_policy,
+                            'sparse': cfg.sparse,
+                            'nfs': cfg.nfs is not None,
+                            'iscsi': cfg.iscsi is not None,
+                        }
+                        for cfg in client.configurations.values()
+                    },
                 }
-                for cfg in self.configuration.configurations.values()
+                for client in self.clients.values()
             },
         }
 

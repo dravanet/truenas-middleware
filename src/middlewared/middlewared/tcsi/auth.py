@@ -16,10 +16,8 @@ from cryptography.exceptions import InvalidSignature
 from google.protobuf.descriptor import FieldDescriptor
 
 from .keytypes import KEY_TYPES
-from .model import CONFIG_SELECTOR, DEFAULT_CONFIGURATION
 
 
-AUTH_VERSION_V1 = b'truenas-csi-auth-v1\x00'
 AUTH_VERSION_V2 = b'truenas-csi-auth-v2\x00'
 KEY_ID_DOMAIN = b'truenas-csi-key-v1\x00'
 KEY_ID_BYTES = 32
@@ -50,9 +48,9 @@ class AuthenticationError(Exception):
 
 @dataclass(frozen=True)
 class AuthScope:
-    """Configuration scope resolved by the server for an authenticated request."""
+    """Client identity resolved by the server for an authenticated request."""
 
-    configuration: str
+    client: str
 
 
 _current_auth_scope: contextvars.ContextVar[Optional[AuthScope]] = (
@@ -73,17 +71,9 @@ def canonical_payload(
     timestamp,
     nonce,
     digest,
-    key_id=None,
+    key_id,
 ):
     """Build the byte string covered by the request signature."""
-    if key_id is None:
-        return b''.join((
-            AUTH_VERSION_V1,
-            _length_prefixed(method.encode('utf-8')),
-            _length_prefixed(timestamp.encode('ascii')),
-            _length_prefixed(nonce),
-            _length_prefixed(digest),
-        ))
     return b''.join((
         AUTH_VERSION_V2,
         _length_prefixed(key_id.encode('ascii')),
@@ -218,13 +208,6 @@ def _single_metadata(metadata, key):
     return values[0]
 
 
-def _optional_single_metadata(metadata, key):
-    values = _metadata_values(metadata, key)
-    if len(values) > 1:
-        raise AuthenticationError(f'duplicate {key} metadata')
-    return values[0] if values else None
-
-
 def _parse_timestamp(value):
     if not _TIMESTAMP_RE.fullmatch(value):
         raise AuthenticationError('invalid timestamp')
@@ -272,22 +255,6 @@ def _parse_key_id(value):
     ):
         raise AuthenticationError('invalid key id')
     return value
-
-
-def _dataset_from_volume_id(volume_id):
-    if not volume_id or '@' in volume_id:
-        return None
-    return volume_id
-
-
-def _dataset_from_snapshot_id(snapshot_id):
-    if not snapshot_id:
-        return None
-
-    dataset, at, name = snapshot_id.rpartition('@')
-    if not dataset or not at or not name or '@' in dataset:
-        return None
-    return dataset
 
 
 class NonceCache:
@@ -344,19 +311,8 @@ class _Key:
         self._public_key.verify(signature, payload)
 
 
-def _unique_keys(keys):
-    result = []
-    seen = set()
-    for key in keys:
-        if key.key_id in seen:
-            continue
-        seen.add(key.key_id)
-        result.append(key)
-    return tuple(result)
-
-
 class SignatureAuth:
-    """Verify request signatures and resolve the request configuration."""
+    """Verify request signatures and resolve the authenticated client."""
 
     def __init__(
         self,
@@ -364,92 +320,26 @@ class SignatureAuth:
         nonce_cache=None,
         clock=None,
     ):
-        self._configuration = config.configuration
+        self._config = config
         self._window = config.server.signature_window
         self._nonce_cache = nonce_cache or NonceCache()
         self._clock = clock or time.time
+        self._keys = {}
 
-        if not self._configuration.keys:
-            raise ValueError('at least one CSI public key is required')
+        for client in config.clients.values():
+            for key_config in client.keys:
+                key = _Key(key_config.key_type, key_config.public_key)
+                if key.key_id in self._keys:
+                    raise ValueError(
+                        f'duplicate CSI key ID configured for client '
+                        f'{client.name!r}'
+                    )
+                self._keys[key.key_id] = (client.name, key)
 
-        key_objects = {}
-
-        def key_object(key_config):
-            identity = (key_config.key_type, key_config.public_key)
-            public_key = key_objects.get(identity)
-            if public_key is None:
-                public_key = _Key(
-                    key_config.key_type,
-                    key_config.public_key,
-                )
-                key_objects[identity] = public_key
-            return public_key
-
-        self._keys = {
-            name: _unique_keys(
-                key_object(key_config)
-                for key_config in self._configuration.keys_for(
-                    configuration,
-                )
-            )
-            for name, configuration in (
-                self._configuration.configurations.items()
-            )
-        }
-        self._fallback_keys = _unique_keys(
-            key_object(key_config)
-            for key_config in self._configuration.keys.values()
-        )
-
-    def _scope_for_dataset(self, dataset):
-        if dataset is None:
-            return ''
-        configuration = self._configuration.configuration_for_dataset(
-            dataset,
-        )
-        if configuration is None:
-            return ''
-        if not dataset.startswith(f'{configuration.dataset}/'):
-            return ''
-        return configuration.name
-
-    def resolve_scope(self, method, request):
-        """Resolve the configuration named by a CSI request."""
-        if method == '/csi.v1.Controller/CreateVolume':
-            name = (
-                getattr(request, 'parameters', {}).get(CONFIG_SELECTOR)
-                or DEFAULT_CONFIGURATION
-            )
-            return name
-        if method in (
-            '/csi.v1.Controller/DeleteVolume',
-            '/csi.v1.Controller/ValidateVolumeCapabilities',
-            '/csi.v1.Controller/ControllerExpandVolume',
-        ):
-            return self._scope_for_dataset(
-                _dataset_from_volume_id(
-                    getattr(request, 'volume_id', ''),
-                ),
-            )
-        if method == '/csi.v1.Controller/CreateSnapshot':
-            return self._scope_for_dataset(
-                _dataset_from_volume_id(
-                    getattr(request, 'source_volume_id', ''),
-                ),
-            )
-        if method == '/csi.v1.Controller/DeleteSnapshot':
-            return self._scope_for_dataset(
-                _dataset_from_snapshot_id(
-                    getattr(request, 'snapshot_id', ''),
-                ),
-            )
-        return ''
-
-    def _keys_for_scope(self, scope):
-        keys = self._keys.get(scope) if scope else None
-        if keys is not None:
-            return keys
-        return self._fallback_keys
+    def client_for(self, auth_scope):
+        if not isinstance(auth_scope, AuthScope) or not auth_scope.client:
+            return None
+        return auth_scope.client
 
     def verify(
         self,
@@ -459,11 +349,11 @@ class SignatureAuth:
         *,
         now=None,
     ):
-        """Verify request metadata and return its resolved configuration."""
+        """Verify request metadata and return the authenticated client."""
         timestamp_text = _single_metadata(metadata, METADATA_TIMESTAMP)
         nonce_text = _single_metadata(metadata, METADATA_NONCE)
         signature_text = _single_metadata(metadata, METADATA_SIGNATURE)
-        key_id_text = _optional_single_metadata(metadata, METADATA_KEY_ID)
+        key_id_text = _single_metadata(metadata, METADATA_KEY_ID)
 
         timestamp = _parse_timestamp(timestamp_text)
         current_time = int(self._clock()) if now is None else now
@@ -472,12 +362,12 @@ class SignatureAuth:
 
         nonce = _parse_base64(nonce_text, 'nonce', NONCE_SIZE)
         signature = _parse_base64(signature_text, 'signature')
-        key_id = (
-            _parse_key_id(key_id_text)
-            if key_id_text is not None
-            else None
-        )
-        scope = self.resolve_scope(method, request)
+        key_id = _parse_key_id(key_id_text)
+        entry = self._keys.get(key_id)
+        if entry is None:
+            raise AuthenticationError('invalid signature')
+        client_name, public_key = entry
+
         payload = canonical_payload(
             method,
             timestamp_text,
@@ -485,23 +375,9 @@ class SignatureAuth:
             request_digest(request),
             key_id=key_id,
         )
-
-        candidates = self._keys_for_scope(scope)
-        if key_id is not None:
-            candidates = tuple(
-                candidate for candidate in candidates
-                if candidate.key_id == key_id
-            )
-
-        public_key = None
-        for candidate in candidates:
-            try:
-                candidate.verify(signature, payload)
-            except InvalidSignature:
-                continue
-            public_key = candidate
-            break
-        if public_key is None:
+        try:
+            public_key.verify(signature, payload)
+        except InvalidSignature:
             raise AuthenticationError('invalid signature')
 
         if not self._nonce_cache.remember(
@@ -512,17 +388,18 @@ class SignatureAuth:
         ):
             raise AuthenticationError('replayed nonce')
 
-        return AuthScope(configuration=scope)
+        return AuthScope(client=client_name)
 
     async def authorize(
         self,
         configuration,
         auth_scope,
     ):
-        """Require the signature scope to match the resolved configuration."""
+        """Require the authenticated client to own the configuration."""
         return (
             isinstance(auth_scope, AuthScope)
-            and auth_scope.configuration == configuration.name
+            and configuration is not None
+            and auth_scope.client == configuration.client
         )
 
 

@@ -140,8 +140,18 @@ class Controller:
         if not await self.auth.authorize(configuration, auth_scope):
             raise Unauthenticated('Request is not authorized for this configuration')
 
-    def _configuration(self, config_name):
-        configuration = self.config.configuration.configuration(config_name)
+    def _configuration(self, auth_scope, config_name):
+        client_name = self.auth.client_for(auth_scope)
+        if client_name is None:
+            raise Unauthenticated(
+                'Request is not authorized for this configuration'
+            )
+        client = self.config.client(client_name)
+        if client is None:
+            raise Unauthenticated(
+                'Request is not authorized for this configuration'
+            )
+        configuration = client.configuration(config_name)
         if configuration is None:
             raise Unavailable(
                 f'No configuration found with name {config_name!r}'
@@ -155,9 +165,7 @@ class Controller:
     ):
         dataset = split_volume_id(volume_id_value)
 
-        configuration = self.config.configuration.configuration_for_dataset(
-            dataset
-        )
+        configuration = self.config.configuration_for_dataset(dataset)
         if configuration is None or not dataset_is_under_root(
             dataset, configuration.dataset
         ):
@@ -174,9 +182,7 @@ class Controller:
     ):
         dataset, name = split_snapshot_id(snapshot_id_value)
 
-        configuration = self.config.configuration.configuration_for_dataset(
-            dataset
-        )
+        configuration = self.config.configuration_for_dataset(dataset)
         if configuration is None or not dataset_is_under_root(
             dataset, configuration.dataset
         ):
@@ -215,7 +221,7 @@ class Controller:
         config_name = (
             request.parameters.get(CONFIG_SELECTOR) or DEFAULT_CONFIGURATION
         )
-        configuration = self._configuration(config_name)
+        configuration = self._configuration(auth_scope, config_name)
         await self._authorize(configuration, auth_scope)
 
         volume, filesystem = _volume_kind(request.volume_capabilities)
@@ -356,7 +362,10 @@ class Controller:
         source_configuration, source_dataset, source_name = (
             self._resolve_snapshot_id(source.id)
         )
-        if source_configuration.name != configuration.name:
+        if (
+            source_configuration.client != configuration.client
+            or source_configuration.name != configuration.name
+        ):
             raise InvalidArgument(
                 'source snapshot and target volume must belong to the '
                 'same configuration'
@@ -688,7 +697,7 @@ class Controller:
             # treated as already deleted.
             return
 
-        configuration = self.config.configuration.configuration_for_dataset(
+        configuration = self.config.configuration_for_dataset(
             dataset
         )
         if configuration is None or not dataset_is_under_root(
@@ -835,7 +844,7 @@ class Controller:
             # Never delete snapshots that were not created by this controller.
             return
 
-        configuration = self.config.configuration.configuration_for_dataset(
+        configuration = self.config.configuration_for_dataset(
             dataset
         )
         if configuration is None or not dataset_is_under_root(

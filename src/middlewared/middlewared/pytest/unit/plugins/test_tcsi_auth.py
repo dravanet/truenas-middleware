@@ -39,37 +39,68 @@ SEEDS = {
 }
 
 
-def keyed_config(global_key='global', config_keys=None, window=15):
-    raw = {
+def key_entry(seed, key_type='ml-dsa-44'):
+    return {
+        'alg': key_type,
+        'publickey': public_key(SEEDS[seed], key_type),
+    }
+
+
+def single_client_config(window=15):
+    return parse_config({
         'schemaVersion': 1,
         'server': {'signatureWindow': window},
-        'keys': {
-            'global': {
-                'alg': 'ml-dsa-44',
-                'publickey': public_key(SEEDS[global_key]),
+        'clients': {
+            'client1': {
+                'keys': [key_entry('global')],
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/default',
+                        'deletePolicy': 'delete',
+                    },
+                    'other': {
+                        'dataset': 'tank/other',
+                        'deletePolicy': 'delete',
+                    },
+                },
             },
         },
-        'configurations': {},
-    }
-    for name, key in (config_keys or {'default': None}).items():
-        config = {
-            'dataset': f'tank/{name}',
-            'deletePolicy': 'delete',
-        }
-        if key is not None:
-            label = f'{name}-key'
-            raw['keys'][label] = {
-                'alg': 'ml-dsa-44',
-                'publickey': public_key(SEEDS[key]),
-            }
-            config['keys'] = [label]
-        raw['configurations'][name] = config
-    return parse_config(raw)
+    })
+
+
+def two_client_config(window=15):
+    return parse_config({
+        'schemaVersion': 1,
+        'server': {'signatureWindow': window},
+        'clients': {
+            'client1': {
+                'keys': [key_entry('global')],
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/client1',
+                        'deletePolicy': 'delete',
+                    },
+                },
+            },
+            'client2': {
+                'keys': [key_entry('default')],
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/client2',
+                        'deletePolicy': 'delete',
+                    },
+                },
+            },
+        },
+    })
 
 
 def signed_metadata(private_key, method, request, *,
                     timestamp=1700000000, nonce=b'\x01' * 16,
-                    key_type='ml-dsa-44', key_id=None):
+                    key_type='ml-dsa-44', key_id=None, include_key_id=True):
+    if key_id is None:
+        key_id = seed_key_id(private_key, key_type)
+    read_key_id = key_id if include_key_id else None
     payload = canonical_payload(
         method,
         str(timestamp),
@@ -82,8 +113,8 @@ def signed_metadata(private_key, method, request, *,
         (METADATA_TIMESTAMP, str(timestamp)),
         (METADATA_NONCE, base64.b64encode(nonce).decode('ascii')),
     ]
-    if key_id is not None:
-        metadata.append((METADATA_KEY_ID, key_id))
+    if include_key_id:
+        metadata.append((METADATA_KEY_ID, read_key_id))
     metadata.append(
         (METADATA_SIGNATURE, base64.b64encode(signature).decode('ascii')),
     )
@@ -108,60 +139,28 @@ def create_volume_request(config_name=None):
     )
 
 
-def test_verify_create_volume_uses_configuration_key():
-    config = keyed_config(
-        config_keys={'default': 'default', 'other': None},
-    )
-    auth = auth_for(config)
-
-    default_request = create_volume_request()
-    metadata = signed_metadata(
-        SEEDS['default'],
-        '/csi.v1.Controller/CreateVolume',
-        default_request,
-    )
-    scope = auth.verify(
-        '/csi.v1.Controller/CreateVolume',
-        default_request,
-        metadata,
-    )
-    assert scope == AuthScope(configuration='default')
-
-    global_request = create_volume_request('other')
-    metadata = signed_metadata(
-        SEEDS['global'],
-        '/csi.v1.Controller/CreateVolume',
-        global_request,
-        nonce=b'\x02' * 16,
-    )
-    scope = auth.verify(
-        '/csi.v1.Controller/CreateVolume',
-        global_request,
-        metadata,
-    )
-    assert scope == AuthScope(configuration='other')
-
-
-def test_verify_rejects_global_key_for_overridden_configuration():
-    config = keyed_config(
-        config_keys={'default': 'default', 'other': None},
-    )
+def test_verify_identifies_client_from_key_id():
+    config = two_client_config()
     auth = auth_for(config)
     request = create_volume_request()
-    metadata = signed_metadata(
-        SEEDS['global'],
-        '/csi.v1.Controller/CreateVolume',
-        request,
-    )
 
-    with pytest.raises(AuthenticationError):
-        auth.verify(
-            '/csi.v1.Controller/CreateVolume', request, metadata,
+    for seed, client, nonce_byte in (
+        ('global', 'client1', 1),
+        ('default', 'client2', 2),
+    ):
+        metadata = signed_metadata(
+            SEEDS[seed],
+            '/csi.v1.Controller/CreateVolume',
+            request,
+            nonce=bytes([nonce_byte]) * 16,
         )
+        assert auth.verify(
+            '/csi.v1.Controller/CreateVolume', request, metadata,
+        ) == AuthScope(client=client)
 
 
-def test_verify_unknown_configuration_uses_global_key_and_scope():
-    config = keyed_config(config_keys={'default': 'default'})
+def test_verify_does_not_depend_on_request_configuration():
+    config = two_client_config()
     auth = auth_for(config)
     request = create_volume_request('missing')
     metadata = signed_metadata(
@@ -169,118 +168,29 @@ def test_verify_unknown_configuration_uses_global_key_and_scope():
         '/csi.v1.Controller/CreateVolume',
         request,
     )
-
     assert auth.verify(
         '/csi.v1.Controller/CreateVolume', request, metadata,
-    ) == AuthScope(configuration='missing')
+    ) == AuthScope(client='client1')
 
 
-@pytest.mark.parametrize('method,message,scope,key', [
-    (
-        '/csi.v1.Controller/DeleteVolume',
-        csi_pb2.DeleteVolumeRequest(volume_id='tank/default/x'),
-        'default',
-        'default',
-    ),
-    (
-        '/csi.v1.Controller/ValidateVolumeCapabilities',
-        csi_pb2.ValidateVolumeCapabilitiesRequest(
-            volume_id='tank/default/x',
-        ),
-        'default',
-        'default',
-    ),
-    (
-        '/csi.v1.Controller/ControllerExpandVolume',
-        csi_pb2.ControllerExpandVolumeRequest(
-            volume_id='tank/default/x',
-        ),
-        'default',
-        'default',
-    ),
-    (
-        '/csi.v1.Controller/CreateSnapshot',
-        csi_pb2.CreateSnapshotRequest(
-            source_volume_id='tank/default/x', name='snap-1',
-        ),
-        'default',
-        'default',
-    ),
-    (
-        '/csi.v1.Controller/DeleteSnapshot',
-        csi_pb2.DeleteSnapshotRequest(
-            snapshot_id='tank/default/x@snap',
-        ),
-        'default',
-        'default',
-    ),
-    (
-        '/csi.v1.Controller/DeleteVolume',
-        csi_pb2.DeleteVolumeRequest(volume_id='tank/outside/x'),
-        '',
-        'global',
-    ),
-    (
-        '/csi.v1.Controller/DeleteVolume',
-        csi_pb2.DeleteVolumeRequest(volume_id='bad@id'),
-        '',
-        'global',
-    ),
-    (
-        '/csi.v1.Controller/DeleteSnapshot',
-        csi_pb2.DeleteSnapshotRequest(snapshot_id='bad-id'),
-        '',
-        'global',
-    ),
-    (
-        '/csi.v1.Controller/ListVolumes',
-        csi_pb2.ListVolumesRequest(),
-        '',
-        'global',
-    ),
-    (
-        '/csi.v1.Controller/ListVolumes',
-        csi_pb2.ListVolumesRequest(),
-        '',
-        'default',
-    ),
-    (
-        '/csi.v1.Controller/DeleteVolume',
-        csi_pb2.DeleteVolumeRequest(volume_id='bad@id'),
-        '',
-        'default',
-    ),
-    (
-        '/csi.v1.Controller/GetCapacity',
-        csi_pb2.GetCapacityRequest(),
-        '',
-        'global',
-    ),
-])
-def test_verify_resolves_scope_from_request(method, message, scope, key):
-    config = keyed_config(config_keys={'default': 'default'})
+def test_verify_rejects_missing_key_id():
+    config = single_client_config()
     auth = auth_for(config)
-    metadata = signed_metadata(SEEDS[key], method, message)
-
-    assert auth.verify(method, message, metadata) == AuthScope(scope)
-
-
-def test_verify_rejects_wrong_configuration_key():
-    config = keyed_config(config_keys={'default': 'default'})
-    auth = auth_for(config)
-    request = csi_pb2.DeleteVolumeRequest(volume_id='tank/default/x')
+    request = create_volume_request()
     metadata = signed_metadata(
         SEEDS['global'],
-        '/csi.v1.Controller/DeleteVolume',
+        '/csi.v1.Controller/CreateVolume',
         request,
+        include_key_id=False,
     )
-
-    with pytest.raises(AuthenticationError):
-        auth.verify('/csi.v1.Controller/DeleteVolume', request, metadata)
+    with pytest.raises(AuthenticationError, match='missing'):
+        auth.verify(
+            '/csi.v1.Controller/CreateVolume', request, metadata,
+        )
 
 
 def test_verify_rejects_modified_request_or_method():
-    config = keyed_config()
+    config = single_client_config()
     auth = auth_for(config)
     original = create_volume_request()
     metadata = signed_metadata(
@@ -303,7 +213,7 @@ def test_verify_rejects_modified_request_or_method():
 
 
 def test_verify_enforces_timestamp_window():
-    config = keyed_config(window=5)
+    config = single_client_config(window=5)
     request = create_volume_request()
     metadata = signed_metadata(
         SEEDS['global'],
@@ -324,7 +234,7 @@ def test_verify_enforces_timestamp_window():
 
 
 def test_verify_rejects_replayed_nonce_and_cache_survives_reload():
-    config = keyed_config()
+    config = single_client_config()
     cache = NonceCache()
     request = create_volume_request()
     metadata = signed_metadata(
@@ -362,7 +272,7 @@ def test_nonce_cache_expires_entries_after_timestamp_window():
     ),
 ])
 def test_verify_rejects_malformed_metadata(mutate):
-    config = keyed_config()
+    config = single_client_config()
     auth = auth_for(config)
     request = create_volume_request()
     metadata = list(signed_metadata(
@@ -378,19 +288,21 @@ def test_verify_rejects_malformed_metadata(mutate):
         )
 
 
-def test_authorize_requires_matching_authenticated_scope():
-    config = keyed_config()
+def test_authorize_requires_owning_client_scope():
+    config = two_client_config()
     auth = auth_for(config)
-    default = config.configuration.configuration('default')
+    config1 = config.configuration('client1', 'default')
+    config2 = config.configuration('client2', 'default')
 
     assert asyncio.run(
-        auth.authorize(default, AuthScope(configuration='default')),
+        auth.authorize(config1, AuthScope(client='client1')),
     )
     assert not asyncio.run(
-        auth.authorize(default, AuthScope(configuration='other')),
+        auth.authorize(config1, AuthScope(client='client2')),
     )
-    assert not asyncio.run(auth.authorize(default, 'default'))
-    assert not asyncio.run(auth.authorize(default, None))
+    assert not asyncio.run(auth.authorize(config2, AuthScope(client='client1')))
+    assert not asyncio.run(auth.authorize(config1, 'client1'))
+    assert not asyncio.run(auth.authorize(config1, None))
 
 
 class FakeContext:
@@ -407,7 +319,7 @@ class FakeContext:
 
 
 def test_interceptor_verifies_before_handler_and_sets_scope():
-    config = keyed_config()
+    config = single_client_config()
     auth = auth_for(config)
     interceptor = SignatureAuthInterceptor(auth)
     request = create_volume_request()
@@ -443,7 +355,7 @@ def test_interceptor_verifies_before_handler_and_sets_scope():
 
         good_context = FakeContext(metadata)
         scope = await wrapped.unary_unary(request, good_context)
-        assert scope == AuthScope(configuration='default')
+        assert scope == AuthScope(client='client1')
         assert good_context.aborted is None
         assert handler_calls == [request]
         assert current_auth_scope() is None
@@ -533,27 +445,9 @@ def test_cross_language_known_answer_vector():
         '1700000000',
         nonce,
         digest,
+        key_id=vectors.ML_DSA_44_KEY_ID,
     )
-    assert payload.hex() == (
-        '747275656e61732d6373692d617574682d7631'
-        '000000001f2f6373692e76312e436f6e74726f6c6c65722f437265617465'
-        '566f6c756d650000000a3137303030303030303000000010000102030405'
-        '060708090a0b0c0d0e0f00000020'
-        '95aba21fbc483d73f8b30b750287cd8391dc6d6be9875a95fd25a0762b9b2471'
-    )
-
-    signature = base64.b64decode(vectors.ML_DSA_44_V1_SIGNATURE)
-
-    config = keyed_config(global_key='vector', config_keys={'default': None})
-    auth = auth_for(config, now=1700000000)
-    metadata = (
-        (METADATA_TIMESTAMP, '1700000000'),
-        (METADATA_NONCE, base64.b64encode(nonce).decode('ascii')),
-        (METADATA_SIGNATURE, base64.b64encode(signature).decode('ascii')),
-    )
-    assert auth.verify(
-        '/csi.v1.Controller/CreateVolume', request, metadata,
-    ) == AuthScope(configuration='default')
+    assert payload.hex() == vectors.ML_DSA_44_V2_PAYLOAD
 
 
 def test_derive_key_id_known_answer_vectors():
@@ -572,6 +466,23 @@ def test_derive_key_id_known_answer_vectors():
         assert '=' not in key_id
 
 
+def vector_config():
+    return parse_config({
+        'schemaVersion': 1,
+        'clients': {
+            'client1': {
+                'keys': [key_entry('vector')],
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/default',
+                        'deletePolicy': 'delete',
+                    },
+                },
+            },
+        },
+    })
+
+
 def test_cross_language_v2_known_answer_vector():
     request = known_answer_request()
     nonce = bytes(range(16))
@@ -584,7 +495,7 @@ def test_cross_language_v2_known_answer_vector():
     )
     assert payload.hex() == vectors.ML_DSA_44_V2_PAYLOAD
 
-    config = keyed_config(global_key='vector', config_keys={'default': None})
+    config = vector_config()
     auth = auth_for(config, now=1700000000)
     metadata = (
         (METADATA_TIMESTAMP, '1700000000'),
@@ -597,47 +508,40 @@ def test_cross_language_v2_known_answer_vector():
     )
     assert auth.verify(
         '/csi.v1.Controller/CreateVolume', request, metadata,
-    ) == AuthScope(configuration='default')
+    ) == AuthScope(client='client1')
 
 
 def ml_dsa_config():
-    raw = {
+    return parse_config({
         'schemaVersion': 1,
-        'keys': {
-            'ml-dsa-44-key': {
-                'alg': 'ml-dsa-44',
-                'publickey': vectors.ML_DSA_44_PUBLIC_KEY,
-            },
-            'ml-dsa-65-key': {
-                'alg': 'ml-dsa-65',
-                'publickey': vectors.ML_DSA_65_PUBLIC_KEY,
+        'clients': {
+            'client1': {
+                'keys': [
+                    {
+                        'alg': 'ml-dsa-44',
+                        'publickey': vectors.ML_DSA_44_PUBLIC_KEY,
+                    },
+                    {
+                        'alg': 'ml-dsa-65',
+                        'publickey': vectors.ML_DSA_65_PUBLIC_KEY,
+                    },
+                ],
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/default',
+                        'deletePolicy': 'delete',
+                    },
+                },
             },
         },
-        'configurations': {
-            'default': {
-                'dataset': 'tank/default',
-                'deletePolicy': 'delete',
-            },
-        },
-    }
-    return parse_config(raw)
+    })
 
 
 @pytest.mark.parametrize('key_id,expected_payload,signature', [
     (
-        None,
-        vectors.ML_DSA_44_V1_PAYLOAD,
-        vectors.ML_DSA_44_V1_SIGNATURE,
-    ),
-    (
         vectors.ML_DSA_44_KEY_ID,
         vectors.ML_DSA_44_V2_PAYLOAD,
         vectors.ML_DSA_44_V2_SIGNATURE,
-    ),
-    (
-        None,
-        vectors.ML_DSA_65_V1_PAYLOAD,
-        vectors.ML_DSA_65_V1_SIGNATURE,
     ),
     (
         vectors.ML_DSA_65_KEY_ID,
@@ -659,113 +563,56 @@ def test_verify_ml_dsa_known_answer_vectors(
     )
     assert payload.hex() == expected_payload
 
-    metadata = [
+    metadata = (
         (METADATA_TIMESTAMP, '1700000000'),
         (METADATA_NONCE, base64.b64encode(nonce).decode('ascii')),
-    ]
-    if key_id is not None:
-        metadata.append((METADATA_KEY_ID, key_id))
-    metadata.append((METADATA_SIGNATURE, signature))
+        (METADATA_KEY_ID, key_id),
+        (METADATA_SIGNATURE, signature),
+    )
 
     auth = auth_for(ml_dsa_config(), now=1700000000)
     assert auth.verify(
-        '/csi.v1.Controller/CreateVolume', request, tuple(metadata),
-    ) == AuthScope(configuration='default')
+        '/csi.v1.Controller/CreateVolume', request, metadata,
+    ) == AuthScope(client='client1')
 
 
 def rotation_config():
-    old_key = public_key(SEEDS['global'])
-    new_key = public_key(SEEDS['default'])
     return parse_config({
         'schemaVersion': 1,
-        'keys': {
-            'old': {'alg': 'ml-dsa-44', 'publickey': old_key},
-            'new': {'alg': 'ml-dsa-44', 'publickey': new_key},
-        },
-        'configurations': {
-            'default': {
-                'dataset': 'tank/default',
-                'deletePolicy': 'delete',
-                'keys': ['old', 'new'],
-            },
-            'restricted': {
-                'dataset': 'tank/restricted',
-                'deletePolicy': 'delete',
-                'keys': ['old'],
+        'clients': {
+            'client1': {
+                'keys': [
+                    key_entry('global'),
+                    key_entry('default'),
+                ],
+                'configurations': {
+                    'default': {
+                        'dataset': 'tank/default',
+                        'deletePolicy': 'delete',
+                    },
+                },
             },
         },
     })
 
 
-def test_verify_v2_selects_each_allowed_rotation_key():
+def test_verify_accepts_each_rotation_key_for_client():
     config = rotation_config()
     request = create_volume_request()
-    old_key_id = seed_key_id(SEEDS['global'])
-    new_key_id = seed_key_id(SEEDS['default'])
 
-    for seed, key_id, nonce in (
-        (SEEDS['global'], old_key_id, b'\x11' * 16),
-        (SEEDS['default'], new_key_id, b'\x12' * 16),
+    for seed, nonce in (
+        ('global', b'\x11' * 16),
+        ('default', b'\x12' * 16),
     ):
         metadata = signed_metadata(
-            seed,
+            SEEDS[seed],
             '/csi.v1.Controller/CreateVolume',
             request,
             nonce=nonce,
-            key_id=key_id,
         )
         assert auth_for(config).verify(
             '/csi.v1.Controller/CreateVolume', request, metadata,
-        ) == AuthScope(configuration='default')
-
-
-def test_verify_v1_without_key_id_tries_all_eligible_keys():
-    config = rotation_config()
-    request = create_volume_request()
-    metadata = signed_metadata(
-        SEEDS['default'],
-        '/csi.v1.Controller/CreateVolume',
-        request,
-        key_id=None,
-    )
-    assert auth_for(config).verify(
-        '/csi.v1.Controller/CreateVolume', request, metadata,
-    ) == AuthScope(configuration='default')
-
-
-def test_verify_key_id_is_scoped_to_configuration_allowlist():
-    config = rotation_config()
-    request = create_volume_request('restricted')
-    old_key_id = seed_key_id(SEEDS['global'])
-    new_key_id = seed_key_id(SEEDS['default'])
-
-    allowed = signed_metadata(
-        SEEDS['global'],
-        '/csi.v1.Controller/CreateVolume',
-        request,
-        nonce=b'\x21' * 16,
-        key_id=old_key_id,
-    )
-    assert auth_for(config).verify(
-        '/csi.v1.Controller/CreateVolume', request, allowed,
-    ) == AuthScope(configuration='restricted')
-
-    # The key is configured top-level, but not allowlisted for this config.
-    for seed, key_id, nonce in (
-        (SEEDS['default'], new_key_id, b'\x22' * 16),
-        (SEEDS['global'], new_key_id, b'\x23' * 16),
-    ):
-        metadata = signed_metadata(
-            seed,
-            '/csi.v1.Controller/CreateVolume',
-            request,
-            nonce=nonce,
-            key_id=key_id,
-        )
-        with pytest.raises(AuthenticationError):
-            auth_for(config).verify(
-                '/csi.v1.Controller/CreateVolume', request, metadata,
-            )
+        ) == AuthScope(client='client1')
 
 
 def test_verify_key_id_is_bound_into_signed_payload():
@@ -798,7 +645,7 @@ def test_verify_key_id_is_bound_into_signed_payload():
     base64.urlsafe_b64encode(bytes(32)).rstrip(b'=').decode('ascii'),
 ])
 def test_verify_rejects_malformed_or_unknown_key_id(key_id):
-    config = keyed_config()
+    config = single_client_config()
     request = create_volume_request()
     metadata = list(signed_metadata(
         SEEDS['global'],
@@ -817,7 +664,7 @@ def test_verify_rejects_malformed_or_unknown_key_id(key_id):
 
 
 def test_verify_rejects_duplicate_key_id_metadata():
-    config = keyed_config()
+    config = single_client_config()
     request = create_volume_request()
     metadata = list(signed_metadata(
         SEEDS['global'],
@@ -830,3 +677,44 @@ def test_verify_rejects_duplicate_key_id_metadata():
         auth_for(config).verify(
             '/csi.v1.Controller/CreateVolume', request, tuple(metadata),
         )
+
+
+def test_empty_clients_fails_closed():
+    config = parse_config({'schemaVersion': 1, 'clients': {}})
+    auth = auth_for(config)
+    request = create_volume_request()
+    metadata = signed_metadata(
+        SEEDS['global'],
+        '/csi.v1.Controller/CreateVolume',
+        request,
+    )
+    with pytest.raises(AuthenticationError):
+        auth.verify(
+            '/csi.v1.Controller/CreateVolume', request, metadata,
+        )
+    assert not asyncio.run(auth.authorize(None, AuthScope(client='client1')))
+
+
+def test_signature_auth_rejects_duplicate_key_ids(monkeypatch):
+    config = single_client_config()
+    # Config parsing already rejects duplicates; verify auth defensively too.
+    client = config.clients['client1']
+    key = client.keys[0]
+    bad_config = type(config)(
+        path=config.path,
+        server=config.server,
+        clients={
+            'client1': type(client)(
+                name=client.name,
+                keys=(key,),
+                configurations=client.configurations,
+            ),
+            'client2': type(client)(
+                name='client2',
+                keys=(key,),
+                configurations={},
+            ),
+        },
+    )
+    with pytest.raises(ValueError, match='duplicate CSI key ID'):
+        SignatureAuth(bad_config)

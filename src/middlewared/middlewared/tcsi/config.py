@@ -9,11 +9,11 @@ import yaml
 from .ids import is_safe_dataset_path
 from .keytypes import KEY_TYPES
 from .model import (
+    ClientConfig,
     ControllerConfig,
     DEFAULT_SIGNATURE_WINDOW,
     ISCSIConfig,
     KeyConfig,
-    LocalConfiguration,
     NFSConfig,
     ServerConfig,
     VolumeConfig,
@@ -125,58 +125,38 @@ def _public_key(value, path, key_type):
     return raw
 
 
-def _parse_keys(raw):
-    raw = _mapping(raw, 'keys')
+def _parse_keys(raw, path):
+    if not isinstance(raw, list):
+        raise ConfigError(f'{path} must be a list of keys')
     if not raw:
-        raise ConfigError('keys must not be empty')
+        raise ConfigError(f'{path} must not be empty')
 
-    keys = {}
-    for name, key_raw in raw.items():
-        if not isinstance(name, str) or not name:
-            raise ConfigError('keys names must be non-empty strings')
-        path = f'keys.{name}'
-        key_raw = _mapping(key_raw, path)
-        _check_keys(key_raw, {'alg', 'publickey'}, path)
+    keys = []
+    for index, key_raw in enumerate(raw):
+        key_path = f'{path}[{index}]'
+        key_raw = _mapping(key_raw, key_path)
+        _check_keys(key_raw, {'alg', 'publickey'}, key_path)
 
         if 'alg' not in key_raw:
-            raise ConfigError(f'{path}.alg is required')
-        key_type = _string(key_raw['alg'], f'{path}.alg')
+            raise ConfigError(f'{key_path}.alg is required')
+        key_type = _string(key_raw['alg'], f'{key_path}.alg')
         if key_type not in KEY_TYPES:
             raise ConfigError(
-                f'{path}.alg must be one of '
+                f'{key_path}.alg must be one of '
                 f'{", ".join(sorted(KEY_TYPES))}'
             )
 
         if 'publickey' not in key_raw:
-            raise ConfigError(f'{path}.publickey is required')
+            raise ConfigError(f'{key_path}.publickey is required')
         public_key = _public_key(
-            key_raw['publickey'], f'{path}.publickey', key_type,
+            key_raw['publickey'], f'{key_path}.publickey', key_type,
         )
 
-        keys[name] = KeyConfig(
-            name=name,
+        keys.append(KeyConfig(
             key_type=key_type,
             public_key=public_key,
-        )
-    return keys
-
-
-def _key_references(value, path, keys):
-    if not isinstance(value, list) or not value:
-        raise ConfigError(f'{path} must be a non-empty list of key names')
-
-    result = []
-    seen = set()
-    for index, item in enumerate(value):
-        item_path = f'{path}[{index}]'
-        name = _string(item, item_path)
-        if name not in keys:
-            raise ConfigError(f'{item_path} references unknown key {name!r}')
-        if name in seen:
-            raise ConfigError(f'{item_path} repeats key {name!r}')
-        seen.add(name)
-        result.append(name)
-    return tuple(result)
+        ))
+    return tuple(keys)
 
 
 def _boolean(value, path):
@@ -367,14 +347,14 @@ def _parse_volume_config(
     raw,
     name,
     path,
+    client_name,
     global_nfs,
     global_iscsi,
-    keys,
 ):
     raw = _mapping(raw, path)
     _check_keys(
         raw,
-        {'dataset', 'deletePolicy', 'sparse', 'nfs', 'iscsi', 'keys'},
+        {'dataset', 'deletePolicy', 'sparse', 'nfs', 'iscsi'},
         path,
     )
 
@@ -397,12 +377,6 @@ def _parse_volume_config(
     if 'sparse' in raw:
         sparse = _boolean(raw['sparse'], f'{path}.sparse')
 
-    key_names = None
-    if 'keys' in raw:
-        key_names = _key_references(
-            raw['keys'], f'{path}.keys', keys,
-        )
-
     nfs = global_nfs
     if raw.get('nfs') is not None:
         nfs = _parse_nfs(raw['nfs'], f'{path}.nfs')
@@ -413,63 +387,99 @@ def _parse_volume_config(
 
     return VolumeConfig(
         name=name,
+        client=client_name,
         dataset=dataset,
         delete_policy=delete_policy,
         sparse=sparse,
         nfs=nfs,
         iscsi=iscsi,
-        keys=key_names,
     )
 
 
-def _parse_local_configuration(raw):
+def _parse_client(name, raw):
+    path = f'clients.{name}'
+    raw = _mapping(raw, path)
+    _check_keys(
+        raw,
+        {'keys', 'nfs', 'iscsi', 'configurations'},
+        path,
+    )
+
     if 'keys' not in raw:
-        raise ConfigError('keys is required')
-    keys = _parse_keys(raw['keys'])
+        raise ConfigError(f'{path}.keys is required')
+    keys = _parse_keys(raw['keys'], f'{path}.keys')
 
     global_nfs = None
     if raw.get('nfs') is not None:
-        global_nfs = _parse_nfs(raw['nfs'], 'nfs')
+        global_nfs = _parse_nfs(raw['nfs'], f'{path}.nfs')
 
     global_iscsi = None
     if raw.get('iscsi') is not None:
-        global_iscsi = _parse_iscsi(raw['iscsi'], 'iscsi')
+        global_iscsi = _parse_iscsi(raw['iscsi'], f'{path}.iscsi')
 
     if 'configurations' not in raw:
-        raise ConfigError('configurations is required')
-    configurations_raw = _mapping(raw['configurations'], 'configurations')
+        raise ConfigError(f'{path}.configurations is required')
+    configurations_raw = _mapping(
+        raw['configurations'], f'{path}.configurations',
+    )
     if not configurations_raw:
-        raise ConfigError('configurations must not be empty')
+        raise ConfigError(f'{path}.configurations must not be empty')
 
     configurations = {}
-    datasets = {}
     for config_name, config_raw in configurations_raw.items():
         if not isinstance(config_name, str) or not config_name:
             raise ConfigError(
-                'configurations keys must be non-empty strings'
+                f'{path}.configurations keys must be non-empty strings'
             )
-        config = _parse_volume_config(
+        configurations[config_name] = _parse_volume_config(
             config_raw,
             config_name,
-            f'configurations.{config_name}',
+            f'{path}.configurations.{config_name}',
+            name,
             global_nfs,
             global_iscsi,
-            keys,
         )
-        if config.dataset in datasets:
-            raise ConfigError(
-                f'configurations.{config_name}.dataset duplicates '
-                f'{datasets[config.dataset]}'
-            )
-        datasets[config.dataset] = config_name
-        configurations[config_name] = config
 
-    return LocalConfiguration(
+    return ClientConfig(
+        name=name,
+        keys=keys,
         nfs=global_nfs,
         iscsi=global_iscsi,
-        keys=keys,
         configurations=configurations,
     )
+
+
+def _validate_unique_keys(clients):
+    seen = {}
+    for client in clients.values():
+        for index, key in enumerate(client.keys):
+            identity = (key.key_type, key.public_key)
+            path = f'clients.{client.name}.keys[{index}]'
+            if identity in seen:
+                raise ConfigError(
+                    f'{path} duplicates {seen[identity]}'
+                )
+            seen[identity] = path
+
+
+def _validate_unique_datasets(clients):
+    seen = {}
+    for client in clients.values():
+        for config in client.configurations.values():
+            path = f'clients.{client.name}.configurations.{config.name}.dataset'
+            for existing, owner in seen.items():
+                if config.dataset == existing:
+                    raise ConfigError(
+                        f'{path} duplicates {owner}'
+                    )
+                if (
+                    config.dataset.startswith(f'{existing}/')
+                    or existing.startswith(f'{config.dataset}/')
+                ):
+                    raise ConfigError(
+                        f'{path} overlaps {owner}'
+                    )
+            seen[config.dataset] = path
 
 
 def parse_config(
@@ -477,25 +487,18 @@ def parse_config(
     path=DEFAULT_CONFIG_PATH,
 ):
     raw = _mapping(raw, 'config')
-    if 'nas' in raw:
-        raise ConfigError(
-            "'nas' is no longer supported; move its contents to the top level"
-        )
     _check_keys(
         raw,
         {
             'schemaVersion',
             'server',
-            'keys',
-            'nfs',
-            'iscsi',
-            'configurations',
+            'clients',
         },
         'config',
     )
 
     if 'schemaVersion' not in raw:
-        raise ConfigError('schemaVersion is required and must be 1')
+        raise ConfigError(f'schemaVersion is required and must be {SCHEMA_VERSION}')
     schema_version = _integer(raw['schemaVersion'], 'schemaVersion')
     if schema_version != SCHEMA_VERSION:
         raise ConfigError(
@@ -504,10 +507,23 @@ def parse_config(
 
     server = _parse_server(raw.get('server'))
 
+    if 'clients' not in raw:
+        raise ConfigError('clients is required')
+    clients_raw = _mapping(raw['clients'], 'clients')
+
+    clients = {}
+    for client_name, client_raw in clients_raw.items():
+        if not isinstance(client_name, str) or not client_name:
+            raise ConfigError('clients names must be non-empty strings')
+        clients[client_name] = _parse_client(client_name, client_raw)
+
+    _validate_unique_keys(clients)
+    _validate_unique_datasets(clients)
+
     return ControllerConfig(
         path=path,
         server=server,
-        configuration=_parse_local_configuration(raw),
+        clients=clients,
     )
 
 

@@ -29,6 +29,9 @@ from middlewared.tcsi.model import (
 
 
 class AllowAllAuth:
+    def client_for(self, auth_scope):
+        return getattr(auth_scope, 'client', None) or 'client1'
+
     async def authorize(self, configuration, auth_scope):
         return True
 
@@ -87,18 +90,15 @@ TESTPUBLICKEY2 = public_key(TEST_SEED2)
 
 def signed_metadata(method, request, seed=TEST_SEED0,
                     timestamp=None, nonce=None, key_id=None,
-                    include_key_id=True, key_type='ml-dsa-44'):
+                    key_type='ml-dsa-44'):
     if seed is None:
         seed = TEST_SEED0
     if timestamp is None:
         timestamp = int(time.time())
     if nonce is None:
         nonce = os.urandom(16)
-    if include_key_id:
-        if key_id is None:
-            key_id = derived_key_id(seed, key_type)
-    else:
-        key_id = None
+    if key_id is None:
+        key_id = derived_key_id(seed, key_type)
     payload = canonical_payload(
         method,
         str(timestamp),
@@ -120,14 +120,13 @@ def signed_metadata(method, request, seed=TEST_SEED0,
 
 
 def make_config(**overrides):
-    raw = {
-        'schemaVersion': 1,
-        'keys': {
-            'default-key': {
+    client = {
+        'keys': [
+            {
                 'alg': 'ml-dsa-44',
                 'publickey': TESTPUBLICKEY0,
             },
-        },
+        ],
         'nfs': {
             'server': 'nas.example.com',
             'allowedhosts': ['client.example.com'],
@@ -153,6 +152,14 @@ def make_config(**overrides):
                 'dataset': 'tank/kept',
                 'deletePolicy': 'retain',
             },
+        },
+    }
+    if 'configurations' in overrides:
+        client['configurations'] = overrides.pop('configurations')
+    raw = {
+        'schemaVersion': 1,
+        'clients': {
+            'client1': client,
         },
     }
     raw.update(overrides)

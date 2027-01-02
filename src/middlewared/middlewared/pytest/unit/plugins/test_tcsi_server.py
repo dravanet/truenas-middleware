@@ -32,14 +32,15 @@ def write_config(tmp_path, listen):
         schemaVersion: 1
         server:
           listen: {listen}
-        keys:
-          default-key:
-            alg: ml-dsa-44
-            publickey: {TESTPUBLICKEY0}
-        configurations:
-          default:
-            dataset: tank/csi
-            deletePolicy: delete
+        clients:
+          client1:
+            keys:
+              - alg: ml-dsa-44
+                publickey: {TESTPUBLICKEY0}
+            configurations:
+              default:
+                dataset: tank/csi
+                deletePolicy: delete
         """))
     return path
 
@@ -259,32 +260,37 @@ def write_keyed_config(tmp_path, listen):
         server:
           listen: {listen}
           signatureWindow: 5
-        keys:
-          global:
-            alg: ml-dsa-44
-            publickey: {TESTPUBLICKEY0}
-          default-key:
-            alg: ml-dsa-44
-            publickey: {TESTPUBLICKEY1}
-          other-key:
-            alg: ml-dsa-44
-            publickey: {TESTPUBLICKEY2}
-        nfs:
-          server: nas.example.com
-          allowedhosts: []
-          allowednetworks: []
-        iscsi:
-          portal: nas.example.com:3260
-          portalid: 1
-        configurations:
-          default:
-            dataset: tank/csi
-            deletePolicy: delete
-            keys: [default-key]
-          other:
-            dataset: tank/other
-            deletePolicy: delete
-            keys: [other-key]
+        clients:
+          client1:
+            keys:
+              - alg: ml-dsa-44
+                publickey: {TESTPUBLICKEY1}
+            nfs:
+              server: nas.example.com
+              allowedhosts: []
+              allowednetworks: []
+            iscsi:
+              portal: nas.example.com:3260
+              portalid: 1
+            configurations:
+              default:
+                dataset: tank/csi
+                deletePolicy: delete
+          client2:
+            keys:
+              - alg: ml-dsa-44
+                publickey: {TESTPUBLICKEY2}
+            nfs:
+              server: nas.example.com
+              allowedhosts: []
+              allowednetworks: []
+            iscsi:
+              portal: nas.example.com:3260
+              portalid: 1
+            configurations:
+              other:
+                dataset: tank/other
+                deletePolicy: delete
         """))
     return path
 
